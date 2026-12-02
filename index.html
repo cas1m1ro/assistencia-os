@@ -1212,7 +1212,7 @@
             <div class="stat" style="background:var(--panel)">
               <div class="muted">Saldo Líquido do Mês</div>
               <div class="num" id="statMesSaldo">R$ 0,00</div>
-              <div class="sub" id="subMesSaldoDetalhe">Entrou − Saiu no mês</div>
+              <div class="sub">Entrou − Saiu no mês</div>
             </div>
           </div>
           <div class="grid3" style="margin-top:10px" id="resumoDiarioBox">
@@ -3094,26 +3094,6 @@ function calcularTotaisMes(mesKey, saidasLista = null) {
   return { entrada, qtd, din, pix, cart, totalSaiu, saldo, saidas };
 }
 
-function calcularResumoServicoLucroMes(mesKey, despesasMes = 0) {
-  let servicos = 0;
-  let lucroOperacional = 0;
-  (db.orders || []).forEach(o => {
-    if (obterMesReferenciaPagamentoOS(o) !== mesKey) return;
-    const v = obterValoresOS(o);
-    servicos += v.servico;
-    lucroOperacional += v.lucro;
-  });
-  (db.quickSales || []).forEach(vr => {
-    if (extrairChaveMesDeTexto(vr.dataHora || vr.dataISO || '') !== mesKey) return;
-    const valor = Number(vr.valor) || 0;
-    servicos += valor;
-    lucroOperacional += valor;
-  });
-  const lucroLiquido = lucroOperacional - (Number(despesasMes) || 0);
-  const percentual = servicos > 0 ? (lucroLiquido / servicos) * 100 : 0;
-  return { servicos, lucroLiquido, percentual };
-}
-
 function arquivarFechamentoMes(mesKey, saidasDoMes = []) {
   if (!mesKey) return;
   if (!Array.isArray(db.historicoMensal)) db.historicoMensal = [];
@@ -4491,7 +4471,6 @@ window.abrirHistoricoCliente = idx => {
                     <button type="button" class="btn sm" onclick="abrirModalEditar('${o.id}')">✏️</button>
                     <button type="button" class="btn warn sm" onclick="imprimirDuasVias('${o.id}')">🖨️</button>
                     <button type="button" class="btn success sm" onclick="abrirModalPDF('${o.id}')">📄</button>
-                    <button type="button" class="btn danger sm" onclick="apagarOSIndividual('${String(o.id).replace(/'/g, "\\'")}')" title="Apagar esta OS permanentemente">🗑️</button>
                   </div>
                 </td>
               </tr>
@@ -5247,15 +5226,8 @@ window.apagarOSIndividual = async id => {
   normalizarNumeracaoOS();
   marcarAlteracaoParaSync('order_delete');
   persistirLocal();
-  const nomeClienteHistorico = clienteSelecionadoHistorico?.name || o.client || '';
   render();
   renderClientes();
-  if (nomeClienteHistorico) {
-    const listaAtualizada = obterListaClientesUnificada();
-    const indiceCliente = listaAtualizada.findIndex(c => normalizarTextoBusca(c.name) === normalizarTextoBusca(nomeClienteHistorico));
-    if (indiceCliente >= 0) abrirHistoricoCliente(indiceCliente);
-    else fecharHistoricoCliente();
-  }
   log(`OS #${id} apagada permanentemente.`);
 
   if (($('#apiUrl').value || '').trim()) await enviarPlanilha();
@@ -5640,7 +5612,6 @@ function render() {
   });
 
   const resumoMes = calcularTotaisMes(mesAtual);
-  const resumoServicoMesAtual = calcularResumoServicoLucroMes(mesAtual, resumoMes.totalSaiu);
   const somaPixCartao = somaPix + somaCartao;
   const totalEntradas = somaDinheiro + somaPixCartao;
 
@@ -5659,7 +5630,6 @@ function render() {
   $('#subMesSaiuDetalhe').textContent = `${resumoMes.saidas.length} saída(s) registrada(s) em ${nomeMes}`;
   $('#statMesSaldo').textContent = money(resumoMes.saldo);
   $('#statMesSaldo').style.color = resumoMes.saldo >= 0 ? 'var(--green)' : 'var(--red)';
-  $('#subMesSaldoDetalhe').textContent = `Serviços: ${money(resumoServicoMesAtual.servicos)} • Lucro Líquido: ${money(resumoServicoMesAtual.lucroLiquido)} • Lucro: ${resumoServicoMesAtual.percentual.toFixed(1)}%`;
 
   const resumoDia = calcularDadosPeriodoPorData(hojeISO(), hojeISO());
   $('#statDiaEntrou').textContent = money(resumoDia.totEntradas);
@@ -5712,8 +5682,7 @@ function render() {
             <div class="mes-header" style="margin-bottom:4px">
               <div>
                 <strong>${h.nomeMes || formatarNomeMesChave(h.mesRef)}</strong> <span class="muted">(${h.mesRef})</span><br>
-                <span class="muted">Entrou: <strong>${money(resumoHist.entrada)}</strong> • Saiu: <strong>${money(resumoHist.totalSaiu)}</strong> • Saldo: <strong>${money(resumoHist.saldo)}</strong></span><br>
-                ${(() => { const r = calcularResumoServicoLucroMes(h.mesRef, resumoHist.totalSaiu); return `<span class="muted">Serviços: <strong>${money(r.servicos)}</strong> • Lucro Líquido: <strong>${money(r.lucroLiquido)}</strong> • Lucro: <strong>${r.percentual.toFixed(1)}%</strong></span>`; })()}
+                <span class="muted">Entrou: <strong>${money(resumoHist.entrada)}</strong> • Saiu: <strong>${money(resumoHist.totalSaiu)}</strong> • Saldo: <strong>${money(resumoHist.saldo)}</strong></span>
               </div>
               <div class="row" style="gap:6px">
                 <button type="button" class="warn sm" onclick="lancarSaidaEmMesHistorico('${h.mesRef}')">+ Lançar Saída no Mês</button>
