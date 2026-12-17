@@ -1,0 +1,8 @@
+{
+  "name": "StartCell - Sistema de OS e PDV",
+  "short_name": "StartCell",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0b0f19",
+  "theme_color": "#0b0f19"
+}
