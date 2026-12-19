@@ -2045,6 +2045,9 @@
           <div class="muted" style="margin-bottom:10px">
             Consulte os backups salvos no Google Drive e escolha a versão que deseja recuperar. Antes de restaurar, o sistema cria automaticamente uma cópia de segurança do banco atual e protege as imagens vinculadas.
           </div>
+          <label class="field" for="backupNuvemChave">Chave de restauração (gerada uma vez no Apps Script)</label>
+          <input id="backupNuvemChave" type="password" autocomplete="new-password" placeholder="Cole aqui a chave de restauração" style="margin-bottom:10px">
+          <div class="muted" style="margin-bottom:10px">Esta chave é diferente da senha de login do sistema. Ela não fica gravada no aparelho.</div>
           <div class="row">
             <button id="btnListarBackupsNuvem" class="primary sm" type="button" onclick="listarBackupsNuvemAssistenciaPro()">☁️ Carregar backups disponíveis</button>
           </div>
@@ -4681,6 +4684,10 @@ let editFotosTemp = [];
 let evidenciasInternasTemp = [];
 let editEvidenciasInternasTemp = [];
 let evidenciasInternasPorOS = {};
+let evidenciasInternasPendentesPorOS = {};
+let sincronizandoEvidenciasInternas = false;
+let sincronizacaoEvidenciasEmAndamento = null;
+let editEvidenciasInternasAlteradas = false;
 let evidenciasInternasCarregadas = Promise.resolve();
 let editOsIdAtual = null;
 let logoTemp = db.empresa.logo || '';
@@ -4776,6 +4783,82 @@ async function carregarEvidenciasInternasIDB() {
     });
   } catch {
     return {};
+  }
+}
+
+async function salvarEvidenciasInternasPendentesIDB() {
+  try {
+    const idb = await abrirFotosIDB();
+    const tx = idb.transaction(IDB_FOTOS_STORE, 'readwrite');
+    tx.objectStore(IDB_FOTOS_STORE).put(evidenciasInternasPendentesPorOS || {}, 'mapaEvidenciasInternasPendentes');
+    await new Promise((resolve, reject) => {
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } catch (err) {
+    console.warn('Não foi possível salvar a fila de evidências pendentes:', err);
+    log('Aviso: não foi possível guardar a fila de envio das imagens neste aparelho.');
+  }
+}
+
+async function carregarEvidenciasInternasPendentesIDB() {
+  try {
+    const idb = await abrirFotosIDB();
+    return await new Promise(resolve => {
+      const tx = idb.transaction(IDB_FOTOS_STORE, 'readonly');
+      const req = tx.objectStore(IDB_FOTOS_STORE).get('mapaEvidenciasInternasPendentes');
+      req.onsuccess = () => resolve(req.result || {});
+      req.onerror = () => resolve({});
+    });
+  } catch {
+    return {};
+  }
+}
+
+function enfileirarEvidenciasInternasNuvem(osId, lista) {
+  const id = String(osId || '').trim();
+  if (!id) return;
+  evidenciasInternasPendentesPorOS[id] = Array.isArray(lista) ? lista.slice() : [];
+  log(`Prints internos da OS #${id} guardados localmente; envio ao Google Drive em segundo plano.`);
+  salvarEvidenciasInternasPendentesIDB().then(() => {
+    sincronizarEvidenciasInternasPendentes();
+  });
+}
+
+async function sincronizarEvidenciasInternasPendentes() {
+  const url = ($('#apiUrl')?.value || '').trim();
+  if (!url || navigator.onLine === false) return false;
+  if (sincronizacaoEvidenciasEmAndamento) return sincronizacaoEvidenciasEmAndamento;
+  const ids = Object.keys(evidenciasInternasPendentesPorOS || {});
+  if (!ids.length) return true;
+
+  sincronizandoEvidenciasInternas = true;
+  sincronizacaoEvidenciasEmAndamento = (async () => {
+    for (const id of ids) {
+      const copiaEnvio = Array.isArray(evidenciasInternasPendentesPorOS[id])
+        ? evidenciasInternasPendentesPorOS[id].slice()
+        : [];
+      try {
+        await enviarEvidenciasInternasNuvem(id, copiaEnvio);
+        // Se o usuário alterou a mesma OS enquanto o envio ocorria, mantém a versão nova na fila.
+        if (JSON.stringify(evidenciasInternasPendentesPorOS[id]) === JSON.stringify(copiaEnvio)) {
+          delete evidenciasInternasPendentesPorOS[id];
+          await salvarEvidenciasInternasPendentesIDB();
+        }
+        log(`Prints internos da OS #${id} sincronizados com o Google Drive.`);
+      } catch (err) {
+        log(`Envio dos prints da OS #${id} pendente: ${err.message}. O sistema tentará novamente quando houver conexão.`);
+      }
+    }
+  })();
+
+  try {
+    await sincronizacaoEvidenciasEmAndamento;
+    return Object.keys(evidenciasInternasPendentesPorOS || {}).length === 0;
+  } finally {
+    sincronizandoEvidenciasInternas = false;
+    sincronizacaoEvidenciasEmAndamento = null;
   }
 }
 
@@ -6556,11 +6639,8 @@ window.apagarOSIndividual = async id => {
 
   db.orders = (db.orders || []).filter(x => String(x.id) !== String(id));
   delete evidenciasInternasPorOS[String(id)];
-  await salvarEvidenciasInternasIDB();
-  if (($('#apiUrl').value || '').trim()) {
-    try { await enviarEvidenciasInternasNuvem(id, []); }
-    catch (err) { log('Aviso: não foi possível apagar os prints da nuvem da OS #' + id + ': ' + err.message); }
-  }
+  salvarEvidenciasInternasIDB();
+  enfileirarEvidenciasInternasNuvem(id, []);
   normalizarNumeracaoOS();
   marcarAlteracaoParaSync('order_delete');
   persistirLocal();
@@ -6629,6 +6709,7 @@ function renderEvidenciasInternas(modo = 'nova') {
 
 async function adicionarEvidenciasInternas(fileList, modo = 'nova') {
   const lista = obterListaEvidenciasInternas(modo);
+  const quantidadeAntes = lista.length;
   for (const f of Array.from(fileList || [])) {
     if (!f || !String(f.type || '').startsWith('image/')) continue;
     if (lista.length >= 20) {
@@ -6637,6 +6718,7 @@ async function adicionarEvidenciasInternas(fileList, modo = 'nova') {
     }
     lista.push(await comprimirImagem(f, 1200, 0.76));
   }
+  if (modo === 'editar' && lista.length !== quantidadeAntes) editEvidenciasInternasAlteradas = true;
   renderEvidenciasInternas(modo);
 }
 
@@ -6656,6 +6738,7 @@ window.colarEvidenciaInterna = async (event, modo = 'nova') => {
 
 window.removerEvidenciaInterna = (modo, indice) => {
   obterListaEvidenciasInternas(modo).splice(indice, 1);
+  if (modo === 'editar') editEvidenciasInternasAlteradas = true;
   renderEvidenciasInternas(modo);
 };
 
@@ -6664,6 +6747,7 @@ window.substituirEvidenciaInterna = async (modo, indice, arquivo) => {
   const lista = obterListaEvidenciasInternas(modo);
   if (indice < 0 || indice >= lista.length) return;
   lista[indice] = await comprimirImagem(arquivo, 1200, 0.76);
+  if (modo === 'editar') editEvidenciasInternasAlteradas = true;
   renderEvidenciasInternas(modo);
 };
 
@@ -6723,6 +6807,7 @@ window.abrirModalEditar = async id => {
   const v = obterValoresOS(o);
   editOsIdAtual = o.id;
   editFotosTemp = Array.isArray(o.fotos) ? o.fotos.slice() : [];
+  editEvidenciasInternasAlteradas = false;
   editEvidenciasInternasTemp = (evidenciasInternasPorOS[String(o.id)] || []).slice();
   renderEditThumbs();
   renderEvidenciasInternas('editar');
@@ -6785,6 +6870,7 @@ if ($('#editSupplierWarrantyNotes')) $('#editSupplierWarrantyNotes').value = o.s
 
     editEvidenciasInternasTemp = nuvem.slice();
     evidenciasInternasPorOS[osIdConsulta] = nuvem.slice();
+    editEvidenciasInternasAlteradas = false;
     renderEvidenciasInternas('editar');
     await salvarEvidenciasInternasIDB();
   }).catch(err => {
@@ -6878,12 +6964,14 @@ paymentDateTime: dataPagamentoAtualizada,
     fotos: editFotosTemp.slice()
   };
 
-  if (editEvidenciasInternasTemp.length) evidenciasInternasPorOS[String(id)] = editEvidenciasInternasTemp.slice();
-  else delete evidenciasInternasPorOS[String(id)];
-  await salvarEvidenciasInternasIDB();
-  if (($('#apiUrl').value || '').trim()) {
-    try { await enviarEvidenciasInternasNuvem(id, editEvidenciasInternasTemp); }
-    catch (err) { log('ERRO ao sincronizar prints internos da OS #' + id + ': ' + err.message); alert('A OS foi salva, mas os prints internos não chegaram ao Google Drive. Verifique a conexão e tente salvar novamente.'); }
+  const evidenciasDaEdicaoMudaram = editEvidenciasInternasAlteradas;
+  const copiaEvidenciasDaEdicao = editEvidenciasInternasTemp.slice();
+  if (evidenciasDaEdicaoMudaram) {
+    if (copiaEvidenciasDaEdicao.length) evidenciasInternasPorOS[String(id)] = copiaEvidenciasDaEdicao;
+    else delete evidenciasInternasPorOS[String(id)];
+    // A gravação local e a fila são iniciadas sem bloquear o fechamento do modal.
+    salvarEvidenciasInternasIDB();
+    enfileirarEvidenciasInternasNuvem(id, copiaEvidenciasDaEdicao);
   }
 
   salvarOuAtualizarClienteSemDuplicar({
@@ -7002,7 +7090,10 @@ $('#btnSalvarUrl').onclick = () => {
   const u = ($('#apiUrl').value || '').trim();
   localStorage.setItem('assistenciaProUrl', u);
   log('URL salva.');
-  if (u) carregarDaPlanilha();
+  if (u) {
+    sincronizarEvidenciasInternasPendentes();
+    carregarDaPlanilha();
+  }
 };
 
 function abrirModalRedefinirSistema() {
@@ -7072,8 +7163,8 @@ async function executarRedefinicaoSistema() {
 function exportarBackupJSON() {
   try {
     const payload = {
-      app: 'AssistenciaPro_OS_v3_5_4',
-      versaoBackup: '3.5.6',
+      app: 'AssistenciaPro_OS_v3_6_0',
+      versaoBackup: '3.6.0',
       exportadoEm: new Date().toISOString(),
       apiUrl: ($('#apiUrl').value || '').trim(),
       db
@@ -7083,12 +7174,12 @@ function exportarBackupJSON() {
     const a = document.createElement('a');
     const stamp = hojeISO();
     a.href = url;
-    a.download = `backup-assistencia-os-v3.5.9-${stamp}.json`;
+    a.download = `backup-assistencia-os-v3.6.0-${stamp}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    log(`Backup exportado: backup-assistencia-os-v3.5.9-${stamp}.json (${(db.orders || []).length} OS).`);
+    log(`Backup exportado: backup-assistencia-os-v3.6.0-${stamp}.json (${(db.orders || []).length} OS).`);
   } catch (err) {
     log('Erro ao gerar backup: ' + err.message);
   }
@@ -7882,6 +7973,30 @@ function obterUrlApiAssistenciaPro() {
   return ($('#apiUrl')?.value || '').trim();
 }
 
+function obterChaveRestauracaoAssistenciaPro() {
+  return ($('#backupNuvemChave')?.value || '').trim();
+}
+
+async function chamarAcaoBackupNuvemAssistenciaPro(acao, dados = {}) {
+  const url = obterUrlApiAssistenciaPro();
+  const chaveRestauracao = obterChaveRestauracaoAssistenciaPro();
+  if (!url) throw new Error('Configure e salve primeiro a URL do Google Apps Script (/exec).');
+  if (!chaveRestauracao) throw new Error('Informe a chave de restauração gerada no Apps Script.');
+  const resposta = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ action: acao, chaveRestauracao, ...dados })
+  });
+  const texto = await resposta.text();
+  let resultado;
+  try { resultado = JSON.parse(texto); }
+  catch { throw new Error('O Apps Script retornou uma resposta inválida. Verifique se a implantação foi atualizada.'); }
+  if (!resposta.ok || !resultado || resultado.ok !== true) {
+    throw new Error(resultado?.erro || 'A operação de backup não foi autorizada.');
+  }
+  return resultado;
+}
+
 async function listarBackupsNuvemAssistenciaPro() {
   const url = obterUrlApiAssistenciaPro();
   const select = $('#backupNuvemSelect');
@@ -7901,10 +8016,9 @@ async function listarBackupsNuvemAssistenciaPro() {
   select.disabled = true;
 
   try {
-    const resposta = await fetch(`${url}?action=listBackups&t=${Date.now()}`, { cache: 'no-store' });
-    const dados = await resposta.json();
-    if (!resposta.ok || !dados || dados.ok !== true || !Array.isArray(dados.backups)) {
-      throw new Error(dados?.erro || 'Não foi possível consultar a pasta de backups.');
+    const dados = await chamarAcaoBackupNuvemAssistenciaPro('listBackups');
+    if (!Array.isArray(dados.backups)) {
+      throw new Error('O Apps Script não retornou uma lista válida de backups.');
     }
 
     backupsNuvemAssistenciaPro = dados.backups;
@@ -7951,10 +8065,9 @@ async function consultarInfoBackupNuvemAssistenciaPro(backupId) {
   info.style.display = 'block';
   info.textContent = 'Conferindo o conteúdo do backup selecionado...';
   try {
-    const resposta = await fetch(`${url}?action=backupInfo&backupId=${encodeURIComponent(backupId)}&t=${Date.now()}`, { cache: 'no-store' });
-    const dados = await resposta.json();
-    if (!resposta.ok || !dados || dados.ok !== true || !dados.backup) {
-      throw new Error(dados?.erro || 'Não foi possível conferir este backup.');
+    const dados = await chamarAcaoBackupNuvemAssistenciaPro('backupInfo', { backupId });
+    if (!dados.backup) {
+      throw new Error('O Apps Script não retornou os dados deste backup.');
     }
     if ($('#backupNuvemSelect')?.value !== backupId) return;
     backupNuvemInfoAtual = dados.backup;
@@ -8006,27 +8119,31 @@ async function restaurarBackupNuvemAssistenciaPro() {
   const status = $('#backupNuvemStatus');
   botao.disabled = true;
   $('#btnListarBackupsNuvem').disabled = true;
-  status.textContent = 'Criando backup preventivo e restaurando os dados... Não feche esta tela.';
+  status.textContent = 'Conferindo envios pendentes e preparando a restauração...';
 
   try {
-    const resposta = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ action: 'restoreBackup', backupId: backupId })
-    });
-    const dados = await resposta.json();
-    if (!resposta.ok || !dados || dados.ok !== true || dados.restaurado !== true) {
-      throw new Error(dados?.erro || 'O servidor não confirmou a restauração.');
+    // Evita que uma fila antiga de imagens termine depois da restauração e sobrescreva os prints recuperados.
+    await sincronizarEvidenciasInternasPendentes();
+    if (Object.keys(evidenciasInternasPendentesPorOS || {}).length > 0) {
+      throw new Error('Ainda existem prints aguardando envio ao Google Drive. Aguarde a sincronização ou resolva a conexão antes de restaurar um backup.');
+    }
+    status.textContent = 'Criando backup preventivo e restaurando os dados... Não feche esta tela.';
+    const dados = await chamarAcaoBackupNuvemAssistenciaPro('restoreBackup', { backupId });
+    if (dados.restaurado !== true) {
+      throw new Error('O servidor não confirmou a restauração.');
     }
 
-    // Limpa apenas o cache local de evidências internas; os vínculos restaurados
-    // serão carregados novamente do Drive quando cada OS for aberta.
+    // Limpa os caches e filas locais antigos; as evidências restauradas serão
+    // carregadas do Drive ao abrir cada OS, sem reenviar dados antigos por cima delas.
     evidenciasInternasPorOS = {};
+    evidenciasInternasPendentesPorOS = {};
     await salvarEvidenciasInternasIDB();
+    await salvarEvidenciasInternasPendentesIDB();
+    evidenciasInternasCarregadas = Promise.resolve();
     db.meta = {
       ...(db.meta || {}),
       pendingSync: false,
-      lastLocalChangeMs: Number(dados.updatedAtMs) || Date.now(),
+      lastLocalChangeMs: 0,
       lastSyncAt: agoraFormatado(),
       lastAction: 'restore_backup'
     };
@@ -8190,7 +8307,11 @@ async function sincronizarFilaPendente(forcarEnvio = false) {
     log('Informe e salve a URL /exec para sincronizar com a planilha.');
     return;
   }
-  if (!forcarEnvio && (!db.meta || !db.meta.pendingSync)) return;
+  if (!forcarEnvio && (!db.meta || !db.meta.pendingSync)) {
+    sincronizarEvidenciasInternasPendentes();
+    return;
+  }
+  sincronizarEvidenciasInternasPendentes();
   await enviarPlanilha();
 }
 
@@ -8203,11 +8324,13 @@ async function sincronizarManualAgora() {
     return;
   }
   log('Sincronizando alterações das OS com a planilha...');
+  sincronizarEvidenciasInternasPendentes();
   await enviarPlanilha();
 }
 
 window.addEventListener('online', () => {
   atualizarPainelRedeSync();
+  sincronizarEvidenciasInternasPendentes();
   log('Conexão com a internet restabelecida.');
   if (($('#apiUrl')?.value || '').trim()) {
     if (db.meta && db.meta.pendingSync) sincronizarFilaPendente(false);
@@ -8223,6 +8346,7 @@ window.addEventListener('offline', () => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
+    sincronizarEvidenciasInternasPendentes();
     if (verificarViradaMesFluxo(true)) render();
     if (sessionStorage.getItem('assistenciaProLogado') === '1' && ($('#apiUrl')?.value || '').trim()) {
       if (db.meta && db.meta.pendingSync) sincronizarFilaPendente(false);
@@ -8232,6 +8356,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 window.addEventListener('focus', () => {
+  sincronizarEvidenciasInternasPendentes();
   if (sessionStorage.getItem('assistenciaProLogado') === '1' && ($('#apiUrl')?.value || '').trim()) {
     if (!db.meta || !db.meta.pendingSync) carregarDaPlanilha();
   }
@@ -8297,12 +8422,11 @@ supplierWarrantyNoFrame: $('#osSupplierWarrantyNoFrame')?.value || 'Não se apli
   normalizarNumeracaoOS();
   const osSalvaRef = db.orders[db.orders.length - 1] || ordem;
   if (evidenciasInternasTemp.length) {
-    evidenciasInternasPorOS[String(osSalvaRef.id)] = evidenciasInternasTemp.slice();
-    await salvarEvidenciasInternasIDB();
-    if (($('#apiUrl').value || '').trim()) {
-      try { await enviarEvidenciasInternasNuvem(osSalvaRef.id, evidenciasInternasTemp); }
-      catch (err) { log('ERRO ao enviar prints internos da OS #' + osSalvaRef.id + ': ' + err.message); alert('A OS foi salva, mas os prints internos não chegaram ao Google Drive. Abra a OS e salve novamente para tentar enviar.'); }
-    }
+    const copiaNovasEvidencias = evidenciasInternasTemp.slice();
+    evidenciasInternasPorOS[String(osSalvaRef.id)] = copiaNovasEvidencias;
+    // A OS é concluída imediatamente; os prints seguem para o Drive em segundo plano.
+    salvarEvidenciasInternasIDB();
+    enfileirarEvidenciasInternasNuvem(osSalvaRef.id, copiaNovasEvidencias);
   }
 
   salvarOuAtualizarClienteSemDuplicar({
@@ -8541,8 +8665,15 @@ carregarFotosIDB().then(mapaFotos => {
   if (restaurou) render();
 });
 
-evidenciasInternasCarregadas = carregarEvidenciasInternasIDB().then(mapa => {
+evidenciasInternasCarregadas = Promise.all([
+  carregarEvidenciasInternasIDB(),
+  carregarEvidenciasInternasPendentesIDB()
+]).then(([mapa, pendentes]) => {
   evidenciasInternasPorOS = mapa && typeof mapa === 'object' ? mapa : {};
+  evidenciasInternasPendentesPorOS = pendentes && typeof pendentes === 'object' ? pendentes : {};
+  if (sessionStorage.getItem('assistenciaProLogado') === '1') {
+    sincronizarEvidenciasInternasPendentes();
+  }
 });
 
 if (sessionStorage.getItem('assistenciaProLogado') === '1') {
@@ -8554,7 +8685,7 @@ if (sessionStorage.getItem('assistenciaProLogado') === '1') {
 
 <footer id="rodapeCreditosHome" class="rodape-creditos" style="text-align: center; font-size: 12px; color: #6c757d; padding: 8px 0;">
   Desenvolvido por Adeilson Casimiro — StartCell -
-<span class="rodape-versao">v3.5.9</span>
+<span class="rodape-versao">v3.6.0</span>
 </footer>
 
 
